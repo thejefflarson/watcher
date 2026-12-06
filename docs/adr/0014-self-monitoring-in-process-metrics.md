@@ -1,6 +1,6 @@
 # 0014. Self-monitoring: emit ops metrics in-process, deep /healthz gates readiness
 
-- Status: Accepted
+- Status: Accepted; readiness gating on retention superseded by [0023](0023-retention-stall-does-not-gate-readiness.md)
 - Date: 2026-07-18
 - Related: [0001](0001-postgres-only-no-clickhouse.md), [0010](0010-ui-embedded-in-server-binary.md), [0011](0011-metric-rollups.md), [0007](0007-retention-by-deletion.md)
 

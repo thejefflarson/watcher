@@ -158,7 +158,7 @@ async fn main() -> anyhow::Result<()> {
     // No downsample sweep: per-series rollups are maintained incrementally on
     // ingest (see otlp::flush_numbers / flush_histograms).
     tokio::spawn(retention::run(
-        pool.clone(),
+        db::connect_retention(&database_url).await?,
         retention_days,
         metrics_raw_hours,
         retention_windows,

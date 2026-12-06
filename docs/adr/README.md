@@ -22,7 +22,7 @@ Copy [`0000-template.md`](0000-template.md) to start one.
 | [0011](0011-metric-rollups.md) | Downsample metrics into rollup buckets | Partially superseded by 0020 |
 | [0012](0012-alerting.md) | Threshold alerting with stored events and optional webhook | Accepted |
 | [0013](0013-auth-at-the-edge.md) | Authenticate at the edge (Cloudflare Access), not in the app | Accepted |
-| [0014](0014-self-monitoring-in-process-metrics.md) | Self-monitoring: emit ops metrics in-process, deep `/healthz` gates readiness | Accepted |
+| [0014](0014-self-monitoring-in-process-metrics.md) | Self-monitoring: emit ops metrics in-process, deep `/healthz` gates readiness | Partially superseded by 0023 |
 | [0015](0015-sustained-condition-alerts.md) | Sustained-condition alerts (`for: 5m`) | Accepted |
 | [0016](0016-self-log-instrumentation.md) | Self-instrument watcher's own logs in-process | Accepted |
 | [0017](0017-self-trace-instrumentation-in-process.md) | Self-instrument watcher's own traces in-process | Accepted |
@@ -31,3 +31,4 @@ Copy [`0000-template.md`](0000-template.md) to start one.
 | [0020](0020-on-ingest-per-series-metric-rollups.md) | On-ingest per-series metric rollups (refines 0011) | Accepted |
 | [0021](0021-online-ddl-lane.md) | Online (non-transactional) schema changes run in an in-app DDL lane | Accepted |
 | [0022](0022-internal-serviceaccount-token-auth-on-api.md) | Accept an internal Kubernetes ServiceAccount-token on `/api` (alongside Access) | Accepted |
+| [0023](0023-retention-stall-does-not-gate-readiness.md) | A retention stall pages; it does not gate readiness | Accepted |

@@ -7,8 +7,8 @@ pub async fn connect(url: &str) -> anyhow::Result<PgPool> {
     // statement_timeout bounds any single statement so a pathological ingest batch
     // or query can't pin one of the (few) pool connections indefinitely — a handful
     // of stuck statements would otherwise exhaust the pool and stall everything.
-    // 60s is far above a normal sub-second read or the size-capped ingest batch, yet
-    // still leaves ample room for the hourly retention sweep's larger DELETEs.
+    // 60s is far above a normal sub-second read or the size-capped ingest batch.
+    // The retention sweep runs on its own pool with a longer bound (connect_retention).
     let opts = PgConnectOptions::from_str(url)?.options([("statement_timeout", "60s")]);
     let pool = PgPoolOptions::new()
         .max_connections(10)
@@ -35,6 +35,31 @@ pub async fn connect(url: &str) -> anyhow::Result<PgPool> {
         .connect_with(opts)
         .await?;
     Ok(pool)
+}
+
+/// The retention sweep's own statement bound, in place of the query pool's 60s.
+///
+/// A ctid-batched DELETE normally commits in seconds, but on a node whose disk is
+/// saturated by co-located work it can take minutes, and a cancelled batch rolls
+/// back. Under the 60s bound a few minutes of I/O pressure fails the whole sweep;
+/// this bound still ends a statement that is truly wedged. The deleted rows are
+/// past retention, so nothing reads or writes them and a slow batch blocks no one.
+pub const RETENTION_STATEMENT_TIMEOUT: &str = "10min";
+
+/// A one-connection pool for the retention sweep, separate from the query pool so
+/// a slow sweep neither holds a query connection nor inherits its 60s bound.
+pub async fn connect_retention(url: &str) -> anyhow::Result<PgPool> {
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .max_lifetime(Duration::from_secs(300))
+        .test_before_acquire(true)
+        .connect_lazy_with(retention_connect_options(url)?);
+    Ok(pool)
+}
+
+fn retention_connect_options(url: &str) -> anyhow::Result<PgConnectOptions> {
+    Ok(PgConnectOptions::from_str(url)?
+        .options([("statement_timeout", RETENTION_STATEMENT_TIMEOUT)]))
 }
 
 /// Run pending migrations on a single dedicated connection — deliberately
@@ -92,7 +117,7 @@ pub fn online_ddl_connect_options(url: &str) -> anyhow::Result<PgConnectOptions>
 
 #[cfg(test)]
 mod tests {
-    use super::{migrate_connect_options, PgConnection};
+    use super::{connect, connect_retention, migrate_connect_options, PgConnection};
     use sqlx::Connection;
     use std::time::{Duration, Instant};
 
@@ -153,5 +178,26 @@ mod tests {
             elapsed < Duration::from_secs(10),
             "must abort within lock_timeout (3s), took {elapsed:?}"
         );
+    }
+
+    /// The retention sweep must not inherit the query pool's 60s bound: a batched
+    /// DELETE slowed by disk pressure would be cancelled and rolled back.
+    #[tokio::test]
+    async fn retention_pool_has_its_own_longer_statement_timeout() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let show = "SHOW statement_timeout";
+        let query: String = sqlx::query_scalar(show)
+            .fetch_one(&connect(&url).await.expect("query pool"))
+            .await
+            .expect("query pool timeout");
+        let retention: String = sqlx::query_scalar(show)
+            .fetch_one(&connect_retention(&url).await.expect("retention pool"))
+            .await
+            .expect("retention pool timeout");
+        assert_eq!(query, "1min");
+        assert_eq!(retention, super::RETENTION_STATEMENT_TIMEOUT);
     }
 }
