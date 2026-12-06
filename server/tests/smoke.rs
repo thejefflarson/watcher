@@ -1030,7 +1030,7 @@ async fn ui_fallback_does_not_shadow_api() {
     }
 }
 
-// --- Self-monitoring + deep /healthz (ADR 0014) -----------------------------
+// --- Self-monitoring + /healthz (ADR 0014, ADR 0023) -----------------------
 
 #[tokio::test]
 #[serial]
@@ -1057,6 +1057,37 @@ async fn healthz_is_ready_when_db_up_and_retention_fresh() {
     assert_eq!(body["status"], "ok");
     assert_eq!(body["db"], true);
     assert_eq!(body["retention_stalled"], false);
+}
+
+/// A stalled retention sweep is reported in the body but must not make watcher
+/// NotReady: shedding traffic would drop all ingest and silence the alert that
+/// pages on the stall.
+#[tokio::test]
+#[serial]
+async fn healthz_stays_ready_while_retention_is_stalled() {
+    let Some(pool) = pool_or_skip().await else {
+        return;
+    };
+    watcher_server::selfmon::record_retention_success(0);
+    std::env::set_var("WATCHER_HEALTHZ_MAX_RETENTION_AGE_SECS", "1");
+    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+
+    let resp = app(pool)
+        .oneshot(
+            Request::builder()
+                .uri("/healthz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    std::env::remove_var("WATCHER_HEALTHZ_MAX_RETENTION_AGE_SECS");
+
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["status"], "ok");
+    assert_eq!(body["retention_stalled"], true);
 }
 
 #[tokio::test]
@@ -2471,7 +2502,7 @@ async fn retention_one_failing_table_does_not_starve_the_rest() {
         .unwrap();
 
     // The sweep as a whole must still report failure — a partial sweep leaves a
-    // table growing, so /healthz has to keep reporting the stall.
+    // table growing, so the stall must keep being reported.
     assert!(res.is_err(), "a failed table must fail the sweep");
     // ...but the tables after the failing one must have been pruned anyway.
     assert_eq!(

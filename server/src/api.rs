@@ -24,10 +24,11 @@ fn internal(e: impl std::fmt::Display) -> ApiError {
     (StatusCode::INTERNAL_SERVER_ERROR, msg)
 }
 
-/// GET /healthz — deep readiness probe: 200 only when the DB is reachable AND
-/// retention isn't stalled past the configured age; otherwise 503. This gates
-/// *readiness* (traffic), not liveness — a stalled retention or a DB outage
-/// should stop new traffic and page, not kill the process.
+/// GET /healthz — readiness probe: 200 when the DB is reachable, otherwise 503.
+/// The body also reports whether retention has stalled; that is informational and
+/// pages through an alert rule rather than gating traffic (see `Health::healthy`).
+/// This gates *readiness*, not liveness: a DB outage should shed traffic, not kill
+/// the process.
 pub async fn healthz(State(pool): State<PgPool>) -> impl IntoResponse {
     let h = crate::selfmon::health(&pool).await;
     let status = if h.healthy() {

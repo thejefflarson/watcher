@@ -140,9 +140,15 @@ pub struct Health {
 }
 
 impl Health {
-    /// Ready to serve traffic: DB reachable AND retention not stalled.
+    /// Ready to serve traffic: the DB is reachable.
+    ///
+    /// A stalled retention sweep is reported but does not gate readiness. Shedding
+    /// traffic over it drops all ingest, silences watcher's own alert evaluation
+    /// (including the retention-stall rule), and makes every heartbeat-based
+    /// watchdog see its target as dead, all for a condition that costs only disk.
+    /// The stall pages through `watcher.retention.last_success_age_seconds` instead.
     pub fn healthy(&self) -> bool {
-        self.db_ok && !self.retention_stalled
+        self.db_ok
     }
 }
 
@@ -595,7 +601,7 @@ mod tests {
     }
 
     #[test]
-    fn health_ready_only_when_db_ok_and_not_stalled() {
+    fn health_ready_whenever_db_ok_even_if_retention_stalled() {
         let ready = Health {
             db_ok: true,
             retention_stalled: false,
@@ -615,7 +621,7 @@ mod tests {
             retention_stalled: true,
             retention_last_success_age_secs: Some(9999),
         };
-        assert!(!stalled.healthy());
+        assert!(stalled.healthy(), "a retention stall must not shed traffic");
     }
 
     #[test]

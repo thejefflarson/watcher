@@ -31,8 +31,28 @@ pub struct Windows {
     pub metrics_days: Option<i32>,
 }
 
-/// Runs forever; ticks immediately, then hourly.
+/// Time between sweeps after one completes.
+pub const SWEEP_INTERVAL: Duration = Duration::from_secs(3600);
+
+/// Time before retrying a sweep that failed. A failure is usually transient load
+/// on the database's disk, and every committed batch is kept, so a prompt retry
+/// finishes the job instead of letting the backlog grow for another full hour.
+pub const RETRY_INTERVAL: Duration = Duration::from_secs(300);
+
+/// How long to wait before the next sweep, given whether this one succeeded.
+pub fn next_sweep_delay(succeeded: bool) -> Duration {
+    if succeeded {
+        SWEEP_INTERVAL
+    } else {
+        RETRY_INTERVAL
+    }
+}
+
+/// Runs forever: sweeps immediately, then every [`SWEEP_INTERVAL`], retrying a
+/// failed sweep after [`RETRY_INTERVAL`].
 ///
+/// * `pool` — the retention pool from `db::connect_retention`, whose statement
+///   bound fits a slow batched DELETE.
 /// * `days` — the global default window, used by any table without its own
 ///   override in `windows`.
 /// * `raw_hours` — retention for raw metric points (a short full-resolution
@@ -43,12 +63,15 @@ pub async fn run(pool: PgPool, days: i32, raw_hours: i32, windows: Windows) {
         tracing::info!("retention disabled (WATCHER_RETENTION_DAYS <= 0)");
         return;
     }
-    let mut interval = tokio::time::interval(Duration::from_secs(3600));
     loop {
-        interval.tick().await;
-        if let Err(e) = prune_once(&pool, days, raw_hours, windows).await {
-            tracing::warn!("retention sweep failed: {e}");
+        let result = prune_once(&pool, days, raw_hours, windows).await;
+        if let Err(e) = &result {
+            tracing::warn!(
+                "retention sweep failed, retrying in {}s: {e}",
+                RETRY_INTERVAL.as_secs()
+            );
         }
+        tokio::time::sleep(next_sweep_delay(result.is_ok())).await;
     }
 }
 
@@ -194,4 +217,20 @@ const RAW_PRUNE_BATCH: i64 = 50_000;
 /// the loop exits after one pass. Returns the total rows deleted.
 pub async fn prune_raw_metrics(pool: &PgPool, raw_hours: i32, batch: i64) -> anyhow::Result<u64> {
     prune_batched(pool, "metrics", "time", "hours", raw_hours, batch).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_successful_sweep_waits_the_full_interval() {
+        assert_eq!(next_sweep_delay(true), SWEEP_INTERVAL);
+    }
+
+    #[test]
+    fn a_failed_sweep_retries_well_before_the_next_interval() {
+        assert_eq!(next_sweep_delay(false), RETRY_INTERVAL);
+        assert!(RETRY_INTERVAL * 6 <= SWEEP_INTERVAL);
+    }
 }
