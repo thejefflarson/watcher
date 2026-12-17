@@ -4,6 +4,7 @@ import { listServices, type ServiceRed } from "../api";
 import { useControls, rangeParams } from "../timerange";
 import { useSort } from "../sort";
 import { firstRunHint } from "../empty";
+import LinkRow from "./LinkRow";
 import SortHeader from "./SortHeader";
 import { fmtDuration } from "./TraceList";
 
@@ -50,7 +51,7 @@ export default function Services() {
         {sorted.map((r) => {
           const pct = (r.error_rate * 100).toFixed(r.error_rate >= 0.1 ? 0 : 1);
           return (
-            <tr key={r.service} className="clickable">
+            <LinkRow key={r.service}>
               <td>
                 <Link
                   className="rowlink"
@@ -66,7 +67,7 @@ export default function Services() {
               <td className="num">{r.p50_ms === null ? "—" : fmtDuration(r.p50_ms)}</td>
               <td className="num">{r.p95_ms === null ? "—" : fmtDuration(r.p95_ms)}</td>
               <td className="num">{r.p99_ms === null ? "—" : fmtDuration(r.p99_ms)}</td>
-            </tr>
+            </LinkRow>
           );
         })}
       </tbody>
