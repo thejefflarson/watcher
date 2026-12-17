@@ -417,6 +417,115 @@ async fn ingest_and_query_a_log() {
     assert_eq!(arr[0]["severity_text"], "INFO");
 }
 
+/// One span, one log and one gauge point, encoded for their `/v1` endpoints. `body` is
+/// the log's text.
+fn one_of_each(body: &str) -> [(&'static str, Vec<u8>); 3] {
+    let resource = || {
+        Some(Resource {
+            attributes: vec![kv("service.name", "api")],
+            ..Default::default()
+        })
+    };
+    let traces = ExportTraceServiceRequest {
+        resource_spans: vec![ResourceSpans {
+            resource: resource(),
+            scope_spans: vec![ScopeSpans {
+                spans: vec![Span {
+                    trace_id: vec![1; 16],
+                    span_id: vec![2; 8],
+                    name: "GET /".to_string(),
+                    start_time_unix_nano: now_nanos(),
+                    end_time_unix_nano: now_nanos(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+    let logs = ExportLogsServiceRequest {
+        resource_logs: vec![ResourceLogs {
+            resource: resource(),
+            scope_logs: vec![ScopeLogs {
+                log_records: vec![LogRecord {
+                    time_unix_nano: now_nanos(),
+                    body: Some(AnyValue {
+                        value: Some(any_value::Value::StringValue(body.to_string())),
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+    [
+        ("/v1/traces", traces.encode_to_vec()),
+        ("/v1/logs", logs.encode_to_vec()),
+        (
+            "/v1/metrics",
+            gauge_request("g", 1.0, now_nanos()).encode_to_vec(),
+        ),
+    ]
+}
+
+/// While the database can't take writes, ingest must answer with a status OTLP
+/// exporters retry, and the retry must land once it can.
+#[tokio::test]
+#[serial]
+async fn ingest_asks_for_a_retry_while_the_database_is_read_only() {
+    let Some(pool) = pool_or_skip().await else {
+        return;
+    };
+    // Every write on this pool fails with 25006, as on a demoted leader.
+    let url = std::env::var("DATABASE_URL").unwrap();
+    let read_only = PgPoolOptions::new()
+        .connect_with(
+            PgConnectOptions::from_str(&url)
+                .unwrap()
+                .options([("default_transaction_read_only", "on")]),
+        )
+        .await
+        .unwrap();
+
+    let demoted = app(read_only);
+    let healthy = app(pool.clone());
+    for ((uri, body), table) in one_of_each("x")
+        .into_iter()
+        .zip(["spans", "logs", "metrics"])
+    {
+        assert_eq!(
+            post_proto(&demoted, uri, body.clone()).await,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{uri}"
+        );
+        assert_eq!(count(&pool, table).await, 0, "{table}");
+        assert_eq!(
+            post_proto(&healthy, uri, body).await,
+            StatusCode::OK,
+            "{uri}"
+        );
+        assert_eq!(count(&pool, table).await, 1, "{table}");
+    }
+}
+
+/// A row Postgres rejects can never succeed, so it must not be answered with a
+/// retryable status: the exporter would resend it forever.
+#[tokio::test]
+#[serial]
+async fn ingest_does_not_ask_for_a_retry_of_a_bad_row() {
+    let Some(pool) = pool_or_skip().await else {
+        return;
+    };
+    // Postgres text can't hold a NUL byte.
+    let [_, (uri, body), _] = one_of_each("a\0b");
+    assert_eq!(
+        post_proto(&app(pool.clone()), uri, body).await,
+        StatusCode::OK
+    );
+    assert_eq!(count(&pool, "logs").await, 0);
+}
+
 #[tokio::test]
 #[serial]
 async fn ingest_a_log_batch_persists_every_row_in_one_call() {
