@@ -26,13 +26,20 @@ struct OtlpGrpc {
     pool: PgPool,
 }
 
+/// `UNAVAILABLE` is the gRPC status OTLP exporters retry.
+fn unavailable(e: otlp::DbUnavailable) -> Status {
+    Status::unavailable(e.to_string())
+}
+
 #[tonic::async_trait]
 impl TraceService for OtlpGrpc {
     async fn export(
         &self,
         request: Request<ExportTraceServiceRequest>,
     ) -> Result<Response<ExportTraceServiceResponse>, Status> {
-        otlp::store_traces(&self.pool, request.into_inner()).await;
+        otlp::store_traces(&self.pool, request.into_inner())
+            .await
+            .map_err(unavailable)?;
         Ok(Response::new(ExportTraceServiceResponse::default()))
     }
 }
@@ -43,7 +50,9 @@ impl LogsService for OtlpGrpc {
         &self,
         request: Request<ExportLogsServiceRequest>,
     ) -> Result<Response<ExportLogsServiceResponse>, Status> {
-        otlp::store_logs(&self.pool, request.into_inner()).await;
+        otlp::store_logs(&self.pool, request.into_inner())
+            .await
+            .map_err(unavailable)?;
         Ok(Response::new(ExportLogsServiceResponse::default()))
     }
 }
@@ -54,7 +63,9 @@ impl MetricsService for OtlpGrpc {
         &self,
         request: Request<ExportMetricsServiceRequest>,
     ) -> Result<Response<ExportMetricsServiceResponse>, Status> {
-        otlp::store_metrics(&self.pool, request.into_inner()).await;
+        otlp::store_metrics(&self.pool, request.into_inner())
+            .await
+            .map_err(unavailable)?;
         Ok(Response::new(ExportMetricsServiceResponse::default()))
     }
 }
