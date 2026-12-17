@@ -12,6 +12,7 @@ import { formatValue } from "../format";
 import { facetLabels } from "../metricLabels";
 import { firstRunHint } from "../empty";
 import { useControls, rangeParams } from "../timerange";
+import LinkRow from "./LinkRow";
 import Sparkline, { Bars } from "./Sparkline";
 
 // A few hours of recent buckets is enough for the inline per-series glance; the
@@ -232,7 +233,7 @@ export default function MetricList({
               const open = expanded.has(m.name);
               return (
                 <Fragment key={m.name}>
-                  <tr className="clickable">
+                  <LinkRow>
                     <td className="mono">
                       {multi && (
                         <button
@@ -259,7 +260,7 @@ export default function MetricList({
                         formatValue(m.last_value, m.unit)
                       )}
                     </td>
-                  </tr>
+                  </LinkRow>
                   {open && (
                     <tr className="subseries-row">
                       <td colSpan={4}>
