@@ -177,7 +177,8 @@ async fn store_batch(pool: &PgPool, spans: Vec<Span>) {
         }],
     };
     crate::selflog::store_guarded(async {
-        crate::otlp::store_traces(pool, req).await;
+        // Best-effort: an outage is already logged and counted in DROP_INSERT.
+        let _ = crate::otlp::store_traces(pool, req).await;
     })
     .await;
 }
