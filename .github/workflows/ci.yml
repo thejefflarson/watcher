@@ -18,13 +18,10 @@ jobs:
     # toolchain needed (just POSIX sh/awk), so it doesn't need the self-hosted
     # runner's rust/postgres setup, but stays on the same runner pool for
     # consistency with the rest of this workflow.
-    runs-on: watcher-runners
-    # The runners are self-hosted and persistent, so never execute code from a
-    # forked pull request on them — that would be arbitrary code execution on
-    # the build infrastructure. Push events and same-repo PRs are fine.
-    if: >-
-      github.event_name != 'pull_request' ||
-      github.event.pull_request.head.repo.full_name == github.repository
+    # Fork PRs run on a GitHub-hosted runner instead: the self-hosted runners are
+    # persistent, so code from a fork could outlive its job there. A maintainer
+    # still has to approve each fork run before it starts.
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-latest' || 'watcher-runners' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: scripts/lint-migrations.sh server/migrations
@@ -34,13 +31,23 @@ jobs:
     # in-cluster sccache redis. The runners now carry a postgres sidecar (cluster
     # repo: charts/actions/runners/values-watcher.yaml) reachable at localhost:5432,
     # so the ARC-can't-run-a-service-container reason for staying hosted is gone.
-    runs-on: watcher-runners
-    # The runners are self-hosted and persistent, so never execute code from a
-    # forked pull request on them — that would be arbitrary code execution on
-    # the build infrastructure. Push events and same-repo PRs are fine.
-    if: >-
-      github.event_name != 'pull_request' ||
-      github.event.pull_request.head.repo.full_name == github.repository
+    # Fork PRs run on a GitHub-hosted runner instead: the self-hosted runners are
+    # persistent, so code from a fork could outlive its job there. A maintainer
+    # still has to approve each fork run before it starts.
+    # A fork run gets a postgres service container in place of the sidecar, and
+    # skips sccache: the R2 credentials live in the runner pod, which it lacks.
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-latest' || 'watcher-runners' }}
+    services:
+      postgres:
+        # An empty image means no service container (the self-hosted sidecar
+        # serves same-repo runs).
+        image: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'postgres:16-alpine' || '' }}
+        env:
+          POSTGRES_USER: watcher
+          POSTGRES_PASSWORD: watcher
+          POSTGRES_DB: watcher
+        ports:
+          - 5432:5432
     env:
       DATABASE_URL: postgres://watcher:watcher@localhost:5432/watcher
       # sccache -> the shared Cloudflare R2 bucket (cluster repo: charts/sccache,
@@ -55,7 +62,7 @@ jobs:
       # while every build still went to redis. If the pod env is missing, sccache degrades
       # to a local disk cache: slower, green, and obvious.
       # CARGO_INCREMENTAL=0 -- sccache can't cache incremental artefacts.
-      RUSTC_WRAPPER: sccache
+      RUSTC_WRAPPER: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'sccache' || '' }}
       CARGO_INCREMENTAL: "0"
     defaults:
       run:
@@ -74,6 +81,7 @@ jobs:
           # PR's first run restores main's warm target/ instead of compiling cold.
           shared-key: watcher-server
       - name: Install sccache
+        if: env.RUSTC_WRAPPER == 'sccache'
         # --force: rust-cache restores cargo's "already installed" metadata on a warm
         # cache, but not the binary, so a plain binstall skips and sccache is absent
         # from PATH (RUSTC_WRAPPER then fails). Force a real install every run.
@@ -85,6 +93,7 @@ jobs:
       # see the measurements in the script. Invoked by absolute path: this job's
       # `defaults.run.working-directory` is `server`, not the repo root.
       - name: Start sccache (fail-soft to local disk if R2 is down)
+        if: env.RUSTC_WRAPPER == 'sccache'
         run: bash "${GITHUB_WORKSPACE}/.github/scripts/start-sccache.sh"
       # The postgres sidecar boots in parallel with the runner container; block until
       # it accepts TCP before building/testing. bash /dev/tcp avoids needing a client.
@@ -103,17 +112,14 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked   # ingest->query integration test against the sidecar DB
       - name: sccache stats
-        if: always()
+        if: always() && env.RUSTC_WRAPPER == 'sccache'
         run: sccache --show-stats
 
   ui:
-    runs-on: watcher-runners
-    # The runners are self-hosted and persistent, so never execute code from a
-    # forked pull request on them — that would be arbitrary code execution on
-    # the build infrastructure. Push events and same-repo PRs are fine.
-    if: >-
-      github.event_name != 'pull_request' ||
-      github.event.pull_request.head.repo.full_name == github.repository
+    # Fork PRs run on a GitHub-hosted runner instead: the self-hosted runners are
+    # persistent, so code from a fork could outlive its job there. A maintainer
+    # still has to approve each fork run before it starts.
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-latest' || 'watcher-runners' }}
     defaults:
       run:
         working-directory: ui
