@@ -333,6 +333,10 @@ export default function TraceWaterfall({
   const t1 = Math.max(...spans.map((s) => epochMicros(s.end_time)));
   const total = Math.max(t1 - t0, 1);
 
+  // `?span=` can name a span that isn't here: a log is usually exported before its
+  // span ends, and a span can be dropped or never exported at all.
+  const selectedSpan = spans.find((s) => s.span_id === selected);
+
   const errorSpans = rows.filter((r) => r.span.status_code === 2).map((r) => r.span);
   const jumpToError = () => {
     if (errorSpans.length === 0) return;
@@ -482,11 +486,12 @@ export default function TraceWaterfall({
           );
         })}
       </div>
-      {selected && (
-        <SpanDetail
-          span={spans.find((s) => s.span_id === selected)!}
-          onClose={() => setSelected(null)}
-        />
+      {selectedSpan && <SpanDetail span={selectedSpan} onClose={() => setSelected(null)} />}
+      {selected && !selectedSpan && (
+        <p className="muted">
+          Span <code>{selected}</code> isn't in this trace. It may not have been exported yet;
+          reload the page to check again.
+        </p>
       )}
     </div>
   );
