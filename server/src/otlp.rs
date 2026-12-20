@@ -62,6 +62,15 @@ fn payload(headers: &HeaderMap, body: Bytes) -> Result<Vec<u8>, std::io::Error> 
     }
 }
 
+/// The HTTP answer for a stored request. 503 is one of the statuses OTLP exporters
+/// retry, so a database outage costs a delay instead of the batch.
+fn store_response(stored: Result<u64, DbUnavailable>, unit: &str) -> (StatusCode, String) {
+    match stored {
+        Ok(n) => (StatusCode::OK, format!("ingested {n} {unit}")),
+        Err(e) => (StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
+    }
+}
+
 pub async fn ingest_traces(
     State(pool): State<PgPool>,
     headers: HeaderMap,
@@ -72,10 +81,7 @@ pub async fn ingest_traces(
         Err(e) => return (StatusCode::BAD_REQUEST, format!("gzip error: {e}")),
     };
     match ExportTraceServiceRequest::decode(&bytes[..]) {
-        Ok(req) => {
-            let n = store_traces(&pool, req).await;
-            (StatusCode::OK, format!("ingested {n} spans"))
-        }
+        Ok(req) => store_response(store_traces(&pool, req).await, "spans"),
         Err(e) => {
             crate::selfmon::DROP_DECODE.fetch_add(1, Ordering::Relaxed);
             (
@@ -99,10 +105,7 @@ pub async fn ingest_logs(
         Err(e) => return (StatusCode::BAD_REQUEST, format!("gzip error: {e}")),
     };
     match ExportLogsServiceRequest::decode(&bytes[..]) {
-        Ok(req) => {
-            let n = store_logs(&pool, req).await;
-            (StatusCode::OK, format!("ingested {n} logs"))
-        }
+        Ok(req) => store_response(store_logs(&pool, req).await, "logs"),
         Err(e) => {
             crate::selfmon::DROP_DECODE.fetch_add(1, Ordering::Relaxed);
             (
@@ -124,10 +127,7 @@ pub async fn ingest_metrics(
         Err(e) => return (StatusCode::BAD_REQUEST, format!("gzip error: {e}")),
     };
     match ExportMetricsServiceRequest::decode(&bytes[..]) {
-        Ok(req) => {
-            let n = store_metrics(&pool, req).await;
-            (StatusCode::OK, format!("ingested {n} metric points"))
-        }
+        Ok(req) => store_response(store_metrics(&pool, req).await, "metric points"),
         Err(e) => {
             crate::selfmon::DROP_DECODE.fetch_add(1, Ordering::Relaxed);
             (
@@ -142,7 +142,24 @@ pub async fn ingest_metrics(
 // Transport-agnostic storage
 // ---------------------------------------------------------------------------
 
-pub async fn store_traces(pool: &PgPool, req: ExportTraceServiceRequest) -> u64 {
+/// Nothing from the request was stored because the database couldn't take writes.
+/// The sender should retry the whole request. Never returned once any row is in: a
+/// retry would then duplicate logs and double-count metric rollups.
+#[derive(Debug)]
+pub struct DbUnavailable;
+
+impl std::fmt::Display for DbUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("database unavailable, retry later")
+    }
+}
+
+impl std::error::Error for DbUnavailable {}
+
+pub async fn store_traces(
+    pool: &PgPool,
+    req: ExportTraceServiceRequest,
+) -> Result<u64, DbUnavailable> {
     // Decode the whole request into rows first, then write them in batched
     // statements (one per chunk) instead of one INSERT round-trip per span — a
     // large export was N sequential awaited inserts, each taking a pool connection.
@@ -156,12 +173,15 @@ pub async fn store_traces(pool: &PgPool, req: ExportTraceServiceRequest) -> u64 
             }
         }
     }
-    let count = write_chunked(pool, &rows, |c, r| Box::pin(insert_spans(c, r))).await;
+    let count = write_chunked(pool, &rows, |c, r| Box::pin(insert_spans(c, r))).await?;
     crate::selfmon::SPANS_INGESTED.fetch_add(count, Ordering::Relaxed);
-    count
+    Ok(count)
 }
 
-pub async fn store_logs(pool: &PgPool, req: ExportLogsServiceRequest) -> u64 {
+pub async fn store_logs(
+    pool: &PgPool,
+    req: ExportLogsServiceRequest,
+) -> Result<u64, DbUnavailable> {
     // Decode the whole request into rows first, then write them in batched
     // statements (one per chunk) instead of one INSERT round-trip per record —
     // the per-row loop was the source of the ~30s ingest p99.
@@ -177,9 +197,9 @@ pub async fn store_logs(pool: &PgPool, req: ExportLogsServiceRequest) -> u64 {
             }
         }
     }
-    let count = write_chunked(pool, &rows, |c, r| Box::pin(insert_logs(c, r))).await;
+    let count = write_chunked(pool, &rows, |c, r| Box::pin(insert_logs(c, r))).await?;
     crate::selfmon::LOGS_INGESTED.fetch_add(count, Ordering::Relaxed);
-    count
+    Ok(count)
 }
 
 /// Rows per batched INSERT. UNNEST binds each column as a single array parameter
@@ -217,6 +237,25 @@ fn is_failover_error(e: &sqlx::Error) -> bool {
         e,
         sqlx::Error::Database(db) if matches!(db.code().as_deref(), Some("25006") | Some("57P01"))
     )
+}
+
+/// True when the database can't take writes at all right now, as opposed to rejecting
+/// this data: a failover still in progress after the retries, no connection to be had,
+/// or a server that is starting up, shutting down or out of connection slots. Trying
+/// the rows one by one would hit the same wall, but the sender can retry later.
+fn is_unavailable_error(e: &sqlx::Error) -> bool {
+    match e {
+        sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed => true,
+        // 08xxx connection exceptions, 53300 too_many_connections,
+        // 57P02 crash_shutdown, 57P03 cannot_connect_now.
+        sqlx::Error::Database(db) => {
+            is_failover_error(e)
+                || db.code().is_some_and(|c| {
+                    c.starts_with("08") || matches!(c.as_ref(), "53300" | "57P02" | "57P03")
+                })
+        }
+        _ => false,
+    }
 }
 
 /// A single write's future, boxed with an explicit `Send` bound. `op` builds one of
@@ -268,16 +307,16 @@ async fn write_with_failover_retry<D: Sync + ?Sized>(
 /// on a fresh connection rather than dropped. On a *non-failover* chunk
 /// error, fall back to inserting each row of that chunk on its own so a single bad
 /// row can't drop the whole batch — every row that still fails is logged and counted
-/// in `DROP_INSERT`, preserving the per-row drop accounting the old loop had. If a
-/// chunk still fails with a failover error after retries are exhausted, per-row
-/// isolation would hit the same read-only wall, so the whole chunk is dropped and
-/// counted once rather than multiplying the retry storm. Returns the number of rows
-/// written.
+/// in `DROP_INSERT`, preserving the per-row drop accounting the old loop had. If the
+/// database is unavailable ([`is_unavailable_error`]), per-row isolation would hit the
+/// same wall, so the chunk isn't split. With nothing stored yet the whole request
+/// fails as [`DbUnavailable`] for the sender to retry; otherwise the chunk is dropped
+/// and counted. Returns the number of rows written.
 async fn write_chunked<T: Sync>(
     pool: &PgPool,
     rows: &[T],
     insert: impl for<'c> Fn(&'c mut PgConnection, &'c [T]) -> WriteFut<'c>,
-) -> u64 {
+) -> Result<u64, DbUnavailable> {
     let mut count = 0u64;
     for chunk in rows.chunks(INSERT_CHUNK) {
         match write_with_failover_retry(pool, chunk, &insert).await {
@@ -285,11 +324,17 @@ async fn write_chunked<T: Sync>(
             // per-row loop, which counted each `execute` (an ON CONFLICT no-op still
             // succeeded and still counted).
             Ok(()) => count += chunk.len() as u64,
-            Err(e) if is_failover_error(&e) => {
-                // Retries exhausted against a still-read-only backend; per-row would
-                // hit the same wall, so drop the chunk and count it once.
+            Err(e) if is_unavailable_error(&e) && count == 0 => {
                 tracing::warn!(
-                    "batch insert dropped ({} rows) after failover retries: {e}",
+                    "database unavailable, asking the sender to retry ({} rows): {e}",
+                    rows.len()
+                );
+                crate::selfmon::DROP_INSERT.fetch_add(rows.len() as u64, Ordering::Relaxed);
+                return Err(DbUnavailable);
+            }
+            Err(e) if is_unavailable_error(&e) => {
+                tracing::warn!(
+                    "batch insert dropped ({} rows), database unavailable: {e}",
                     chunk.len()
                 );
                 crate::selfmon::DROP_INSERT.fetch_add(chunk.len() as u64, Ordering::Relaxed);
@@ -312,7 +357,7 @@ async fn write_chunked<T: Sync>(
             }
         }
     }
-    count
+    Ok(count)
 }
 
 /// A whole request is buffered in memory before the batched write, so cap how many
@@ -321,7 +366,10 @@ async fn write_chunked<T: Sync>(
 /// of magnitude smaller; points past the cap are dropped.
 const MAX_POINTS_PER_REQUEST: usize = 100_000;
 
-pub async fn store_metrics(pool: &PgPool, req: ExportMetricsServiceRequest) -> u64 {
+pub async fn store_metrics(
+    pool: &PgPool,
+    req: ExportMetricsServiceRequest,
+) -> Result<u64, DbUnavailable> {
     // Collect the whole request's points up front, then write them in two batched
     // statements (numbers, histograms) instead of one round-trip per point. A
     // single OTLP export from the collector carries hundreds of points; batching
@@ -348,9 +396,14 @@ pub async fn store_metrics(pool: &PgPool, req: ExportMetricsServiceRequest) -> u
     // The two flushes hit disjoint rollup rows (different kinds), so run them
     // concurrently rather than one after the other.
     let (n, h) = tokio::join!(flush_numbers(pool, nums), flush_histograms(pool, hists));
-    let stored = n + h;
+    // Fail only if neither flush stored anything; see DbUnavailable.
+    let stored = match (n, h) {
+        (Ok(n), Ok(h)) => n + h,
+        (Ok(stored), Err(_)) | (Err(_), Ok(stored)) if stored > 0 => stored,
+        _ => return Err(DbUnavailable),
+    };
     crate::selfmon::METRIC_POINTS_INGESTED.fetch_add(stored, Ordering::Relaxed);
-    stored
+    Ok(stored)
 }
 
 // ---------------------------------------------------------------------------
@@ -737,11 +790,11 @@ async fn insert_numbers(conn: &mut PgConnection, b: &NumBatch) -> Result<(), sql
 /// parallel arrays, a data-modifying CTE writes the raw rows, then a GROUP BY
 /// pre-aggregates points that share a (name, series_key, bucket) so the
 /// ON CONFLICT upsert never touches the same rollup row twice. Returns the number
-/// of raw points written (0 on error or empty batch).
-async fn flush_numbers(pool: &PgPool, rows: Vec<NumRow>) -> u64 {
+/// of raw points written (0 on an empty or rejected batch).
+async fn flush_numbers(pool: &PgPool, rows: Vec<NumRow>) -> Result<u64, DbUnavailable> {
     let n = rows.len();
     if n == 0 {
-        return 0;
+        return Ok(0);
     }
     // One move pass into the parallel arrays sqlx's `unnest` binds — owned fields
     // (attrs, service, …) move out of each row rather than being cloned.
@@ -773,14 +826,18 @@ async fn flush_numbers(pool: &PgPool, rows: Vec<NumRow>) -> u64 {
     // The whole-batch write goes through failover retry: a Patroni failover's
     // read-only error is retried on a fresh connection, not dropped. There's no per-row
     // fallback here (a metrics batch is one aggregating statement), so on a persistent
-    // error — failover retries exhausted or any other DB error — the batch drops and
-    // every point counts in DROP_INSERT, exactly as before.
+    // error — failover retries exhausted or any other DB error — nothing is stored and
+    // every point counts in DROP_INSERT.
     match write_with_failover_retry(pool, &b, |c, b| Box::pin(insert_numbers(c, b))).await {
-        Ok(()) => n as u64,
+        Ok(()) => Ok(n as u64),
         Err(e) => {
             tracing::warn!("batch insert metrics failed: {e}");
             crate::selfmon::DROP_INSERT.fetch_add(n as u64, Ordering::Relaxed);
-            0
+            if is_unavailable_error(&e) {
+                Err(DbUnavailable)
+            } else {
+                Ok(0)
+            }
         }
     }
 }
@@ -790,11 +847,11 @@ async fn flush_numbers(pool: &PgPool, rows: Vec<NumRow>) -> u64 {
 /// batch travels as a JSONB array (one object per point) that `jsonb_array_elements`
 /// expands and casts back to `float8[]`/`bigint[]`. The rollup fold sums
 /// bucket_counts element-wise via the `array_sum` aggregate. Returns the number of
-/// points written (0 on error or empty batch).
-async fn flush_histograms(pool: &PgPool, rows: Vec<HistRow>) -> u64 {
+/// points written (0 on an empty or rejected batch).
+async fn flush_histograms(pool: &PgPool, rows: Vec<HistRow>) -> Result<u64, DbUnavailable> {
     let n = rows.len();
     if n == 0 {
-        return 0;
+        return Ok(0);
     }
     // Move each row's fields into the JSONB payload rather than cloning them.
     let payload = serde_json::Value::Array(
@@ -824,11 +881,15 @@ async fn flush_histograms(pool: &PgPool, rows: Vec<HistRow>) -> u64 {
         width: rollup_width(),
     };
     match write_with_failover_retry(pool, &b, |c, b| Box::pin(insert_histograms(c, b))).await {
-        Ok(()) => n as u64,
+        Ok(()) => Ok(n as u64),
         Err(e) => {
             tracing::warn!("batch insert histograms failed: {e}");
             crate::selfmon::DROP_INSERT.fetch_add(n as u64, Ordering::Relaxed);
-            0
+            if is_unavailable_error(&e) {
+                Err(DbUnavailable)
+            } else {
+                Ok(0)
+            }
         }
     }
 }
