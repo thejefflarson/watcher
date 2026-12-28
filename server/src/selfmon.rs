@@ -431,7 +431,7 @@ async fn collect_metrics(pool: &PgPool) -> anyhow::Result<Vec<Metric>> {
 /// `numerator / denominator`, or `None` when `denominator` is zero (an empty
 /// or not-yet-analyzed table) rather than reporting a misleading 0.
 fn safe_ratio(numerator: i64, denominator: i64) -> Option<f64> {
-    (denominator > 0).then(|| numerator as f64 / denominator as f64)
+    (denominator > 0).then_some(numerator as f64 / denominator as f64)
 }
 
 /// Fraction of `ROLLUP_TABLE`'s tuples that are dead — the same quantity
