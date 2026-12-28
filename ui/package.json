@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "lint": "eslint .",
+    "lint": "oxlint -c .oxlintrc.json src",
     "test": "vitest run",
     "preview": "vite preview"
   },
@@ -20,12 +20,9 @@
     "@testing-library/react": "^16.3.3",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
-    "@typescript-eslint/parser": "^8.75.0",
     "@vitejs/plugin-react": "^6.3.1",
-    "eslint": "^10.17.0",
-    "eslint-plugin-jsx-a11y-x": "^0.2.1",
-    "eslint-plugin-react-hooks": "^7.1.1",
     "jsdom": "^31.3.0",
+    "oxlint": "^1.100.0",
     "typescript": "^6.0.3",
     "vite": "^8.4.5",
     "vitest": "^5.1.2",

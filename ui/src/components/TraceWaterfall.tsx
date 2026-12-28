@@ -234,6 +234,7 @@ function Minimap({
   const viewHeight =
     scroll.scrollHeight > 0 ? Math.max((scroll.clientHeight / scroll.scrollHeight) * H, 2) : H;
   return (
+    // oxlint-disable-next-line jsx-a11y/click-events-have-key-events, jsx-a11y/no-noninteractive-element-interactions -- pointer-only overview; the trace rows below are the keyboard path. eslint's jsx-a11y did not flag this <svg>.
     <svg
       className="minimap"
       width="100%"
