@@ -4,6 +4,7 @@ import { listTraces, type TraceSummary } from "../api";
 import { useControls, rangeParams } from "../timerange";
 import { useSort } from "../sort";
 import { firstRunHint } from "../empty";
+import LinkRow from "./LinkRow";
 import SortHeader from "./SortHeader";
 
 export function fmtDuration(ms: number): string {
@@ -121,7 +122,7 @@ export default function TraceList({ to }: { to: (traceId: string) => string }) {
           </thead>
           <tbody>
             {sorted.map((t) => (
-              <tr key={t.trace_id} className="clickable">
+              <LinkRow key={t.trace_id}>
                 <td>
                   <Link className="rowlink" to={to(t.trace_id)}>
                     {t.service ?? "—"}
@@ -132,7 +133,7 @@ export default function TraceList({ to }: { to: (traceId: string) => string }) {
                 <td className="num">{fmtDuration(t.duration_ms)}</td>
                 <td className="num">{t.span_count}</td>
                 <td className={"num" + (t.error_count > 0 ? " err" : "")}>{t.error_count}</td>
-              </tr>
+              </LinkRow>
             ))}
           </tbody>
         </table>

@@ -8,6 +8,7 @@ import {
 } from "../api";
 import { formatValue } from "../format";
 import { useControls } from "../timerange";
+import LinkRow from "./LinkRow";
 
 const fmtTime = (s: string) => new Date(s).toLocaleString();
 
@@ -148,7 +149,7 @@ export default function Alerts() {
               const openIso =
                 openMs !== undefined ? new Date(openMs).toISOString() : null;
               return (
-                <tr key={r.id} className="clickable">
+                <LinkRow key={r.id}>
                   <td
                     className={
                       r.firing ? "sev-error" : r.enabled ? "muted" : "disabled"
@@ -179,7 +180,7 @@ export default function Alerts() {
                   <td>
                     <BreachStrip fires={byRule.fires.get(r.id) ?? []} now={now} />
                   </td>
-                </tr>
+                </LinkRow>
               );
             })}
           </tbody>
