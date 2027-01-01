@@ -39,7 +39,9 @@ pub static METRIC_POINTS_INGESTED: AtomicU64 = AtomicU64::new(0);
 /// Dropped-point counters, one per existing drop path:
 /// * `DROP_CAP` — requests truncated by `MAX_POINTS_PER_REQUEST`;
 /// * `DROP_DECODE` — requests rejected by a protobuf decode error;
-/// * `DROP_INSERT` — rows whose insert failed (a failed batch counts its size).
+/// * `DROP_INSERT` — rows whose insert failed (a failed batch counts its size). Also
+///   counts requests refused with a retryable status while the database is
+///   unavailable, so an outage shows here even if the sender's retry lands later.
 pub static DROP_CAP: AtomicU64 = AtomicU64::new(0);
 pub static DROP_DECODE: AtomicU64 = AtomicU64::new(0);
 pub static DROP_INSERT: AtomicU64 = AtomicU64::new(0);
@@ -209,7 +211,8 @@ pub async fn emit_once(pool: &PgPool) -> anyhow::Result<()> {
             ..Default::default()
         }],
     };
-    crate::otlp::store_metrics(pool, req).await;
+    // Best-effort: an outage is already logged and counted in DROP_INSERT.
+    let _ = crate::otlp::store_metrics(pool, req).await;
     Ok(())
 }
 

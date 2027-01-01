@@ -331,7 +331,8 @@ async fn store_batch(pool: &PgPool, records: Vec<LogRecord>) {
     // The guard makes every `tracing` event emitted by the store path (sqlx,
     // insert-failure warnings) invisible to this layer — the anti-feedback core.
     store_guarded(async {
-        crate::otlp::store_logs(pool, req).await;
+        // Best-effort: an outage is already logged and counted in DROP_INSERT.
+        let _ = crate::otlp::store_logs(pool, req).await;
     })
     .await;
 }
